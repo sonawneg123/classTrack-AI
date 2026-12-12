@@ -7,11 +7,17 @@ const { mimeToFileType } = require('../middleware/upload.middleware');
 const { extractFromTxt, extractFromPdf, toBase64DataUrl } = require('./ai/extractor.service');
 const { analyzeText, analyzeImage } = require('./ai/groq.service');
 const { enqueue } = require('./ai/queue.service');
+const config = require('../config');
 const logger = require('../utils/logger.util');
 
 const taskRepo       = require('../repositories/task.repository');
 const submissionRepo = require('../repositories/submission.repository');
 const notifRepo      = require('../repositories/notification.repository');
+
+// Minutes a submission may stay in 'analyzing' before it is treated as stale.
+// Groq timeout is 60 s/request × max 3 attempts = ~3 min absolute worst case.
+// 15 minutes provides a generous safety margin above that.
+const STUCK_ANALYZING_THRESHOLD_MINUTES = 15;
 
 // ---------------------------------------------------------------------------
 // Tasks
@@ -175,4 +181,108 @@ async function getMySubmissionHistory(submissionId, studentId) {
   return submissionRepo.getVersionHistory(submissionId);
 }
 
-module.exports = { getMyTasks, submitTask, getMySubmissions, getMySubmissionHistory };
+// ---------------------------------------------------------------------------
+// Startup crash recovery
+// ---------------------------------------------------------------------------
+/**
+ * Called once at server startup.
+ *
+ * Any submission left in 'analyzing' state means the server crashed or was
+ * restarted while Groq evaluation was in flight.  We atomically reset those
+ * submissions back to 'submitted' and re-enqueue them through the existing
+ * AI evaluation path.
+ *
+ * Concurrency / duplicate-protection: the UPDATE … RETURNING is atomic —
+ * two concurrent server startups will each claim disjoint sets (or one will
+ * claim zero rows).
+ *
+ * Safe to call multiple times — only genuinely stale rows are affected.
+ * Recovery errors for individual submissions are logged but do not prevent
+ * the remaining submissions from being recovered.
+ * A top-level DB error is swallowed so a recovery failure never blocks startup.
+ */
+async function recoverStuckSubmissions() {
+  try {
+    const stuckRows = await submissionRepo.claimStuckAnalyzing(STUCK_ANALYZING_THRESHOLD_MINUTES);
+
+    if (stuckRows.length === 0) {
+      logger.info('[AI Recovery] Startup recovery: no stuck analyzing submissions found.');
+      return;
+    }
+
+    logger.warn('[AI Recovery] Startup recovery: found stale analyzing submissions', {
+      count: stuckRows.length,
+      ids:   stuckRows.map((r) => r.id),
+      thresholdMinutes: STUCK_ANALYZING_THRESHOLD_MINUTES,
+    });
+
+    // Re-queue each recovered submission individually.  A failure for one must
+    // not prevent the others from being attempted.
+    for (const row of stuckRows) {
+      setImmediate(async () => {
+        try {
+          // Fetch the task so we have title / description / max_score for the prompt.
+          const task = await taskRepo.findById(row.task_id);
+          if (!task) {
+            logger.error('[AI Recovery] Task not found for recovered submission — marking failed', {
+              submissionId: row.id,
+              taskId: row.task_id,
+            });
+            await submissionRepo.markFailed(row.id);
+            return;
+          }
+
+          if (!_aiEnabled(task)) {
+            // AI was disabled on the task — leave in 'submitted' (already reset by claimStuckAnalyzing).
+            logger.info('[AI Recovery] AI disabled on task — skipping recovery re-queue', {
+              submissionId: row.id,
+              taskId: task.id,
+            });
+            return;
+          }
+
+          logger.info('[AI Recovery] Re-queuing recovered submission', {
+            submissionId: row.id,
+            taskId: task.id,
+          });
+
+          // Re-mark as analyzing before we enqueue (mirrors the normal submit path).
+          await submissionRepo.markAnalyzing(row.id);
+
+          const fileInfo = {
+            fileType:  row.file_type || 'text',
+            filePath:  row.file_path || null,
+            typedText: row.typed_text || null,
+          };
+
+          await enqueue(
+            () => _performAnalysis(row.id, task, fileInfo),
+            `recover-analyze-${row.id}`,
+            async (err) => {
+              logger.error('[AI Recovery] Recovered submission permanently failed', {
+                submissionId: row.id,
+                error: err?.message,
+              });
+              await submissionRepo.markFailed(row.id);
+            }
+          );
+
+          logger.info('[AI Recovery] Recovered submission evaluation complete', {
+            submissionId: row.id,
+          });
+        } catch (err) {
+          logger.error('[AI Recovery] Error recovering submission', {
+            submissionId: row.id,
+            error: err.message,
+          });
+        }
+      });
+    }
+  } catch (err) {
+    logger.error('[AI Recovery] Startup recovery failed — server will continue', {
+      error: err.message,
+    });
+  }
+}
+
+module.exports = { getMyTasks, submitTask, getMySubmissions, getMySubmissionHistory, recoverStuckSubmissions };

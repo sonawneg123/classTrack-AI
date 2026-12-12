@@ -77,7 +77,30 @@ class SubmissionRepository extends BaseRepository {
   }
 
   async markAnalyzing(id) {
-    return this.updateById(id, { status: 'analyzing' });
+    return this.updateById(id, { status: 'analyzing', updated_at: new Date() });
+  }
+
+  /**
+   * Atomically claims all submissions stuck in 'analyzing' older than the
+   * given threshold by resetting them to 'submitted'.  Returns the claimed
+   * rows so the caller can re-queue them.
+   *
+   * Using a single UPDATE … RETURNING is the concurrency guard: two
+   * concurrent server startups can only claim a row once.
+   *
+   * @param {number} thresholdMinutes  Treat as stale after this many minutes.
+   * @returns {Promise<Array>}  Claimed submission rows (id, task_id, student_id, file_path, file_type, typed_text)
+   */
+  async claimStuckAnalyzing(thresholdMinutes) {
+    const [rows] = await this.pool.query(
+      `UPDATE submissions
+       SET status = 'submitted', updated_at = NOW()
+       WHERE status = 'analyzing'
+         AND updated_at < NOW() - ($1 * interval '1 minute')
+       RETURNING id, task_id, student_id, file_path, file_type, typed_text`,
+      [thresholdMinutes]
+    );
+    return rows;
   }
 
   async markAnalyzed(id, aiResult, extractedText) {
